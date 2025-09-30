@@ -1,653 +1,383 @@
-use crate::channel::{ChannelInternal, SessionAction};
-use crate::error::{LinearError::*, SessionError::*, SyntaxError::*, ArenaError::*};
-use crate::game_semantics::{eval_game, Arena};
-use crate::syntax::{insert_var, Env, LinearEnv, Memory, Term, Type, TypeEnv, Value};
-use std::cell::RefCell;
+use crate::channel::SessionAction;
+use crate::error::{SessionError::*, SyntaxError::*};
+use crate::game_semantics::{eval_game, Arena, Process, SharedArena};
+use crate::syntax::{CmlTerm, SessionTerm, Type, Value};
 use std::collections::HashMap;
 use std::error::Error;
-use std::rc::Rc;
-
-#[derive(Debug, Clone)]
-pub struct Process {
-    pub term: Term,
-    pub env: Env,
-    pub linear_env: LinearEnv,
-    pub memory: Memory,
-    pub current_node: Option<usize>,
-    pub causal_context: Vec<usize>,
-    pub continuations: Vec<Term>,
-}
-
-impl Process {
-    pub fn new(term: Term) -> Self {
-        Process {
-            term,
-            env: Env::new(),
-            linear_env: LinearEnv::new(),
-            current_node: None,
-            causal_context: Vec::new(),
-            memory: Memory::new(),
-            continuations: Vec::new(),
-        }
-    }
-
-    pub fn with_causal_node(&self, node_id: usize) -> Self {
-        let mut new_process = self.clone();
-        new_process.causal_context = vec![node_id];
-        new_process
-    }
-
-    pub fn with_term(&self, term: Term) -> Self {
-        let mut new_process = self.clone();
-        new_process.term = term;
-        new_process
-    }
-
-    pub fn split_parallel(self) -> Result<(Process, Process), Box<dyn Error>> {
-        if let Term::Parallel(left, right) = self.term {
-            let (left_env, right_env) = self.linear_env.split()?;
-
-            let left_process = Process {
-                term: *left,
-                env: self.env.clone(),
-                linear_env: left_env,
-                memory: self.memory.clone(),
-                current_node: self.current_node,
-                continuations: self.continuations.clone(),
-                causal_context: self.causal_context.clone(),
-            };
-
-            let right_process = Process {
-                term: *right,
-                env: self.env.clone(),
-                linear_env: right_env,
-                memory: self.memory.clone(),
-                current_node: self.current_node,
-                continuations: self.continuations.clone(),
-                causal_context: self.causal_context.clone(),
-            };
-
-            Ok((left_process, right_process))
-        } else {
-            Err(Box::new(InvalidParallelTerm))
-        }
-    }
-
-    pub fn current_session_action(&self) -> Option<SessionAction> {
-        match &self.term {
-            Term::Send(_, _) => Some(SessionAction::Send(Type::Unit)),
-            Term::Receive(_, _, _) => Some(SessionAction::Receive(Type::Unit)),
-            Term::Select(_, label, _) => label.get_session_type(),
-            Term::Offer(_, _) => Some(SessionAction::Branch(vec![])),
-            Term::Link(_,_) => Some(SessionAction::End),
-            _ => None,
-        }
-    }
-
-    pub fn get_arena_nodes(&self) -> Option<(usize, usize)> {
-        match (self.current_node, self.causal_context.last()) {
-            (Some(current), Some(parent)) => Some((current, *parent)),
-            _ => None
-        }
-    }
-}
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Default)]
-pub struct Runtime {
-    pub processes: Vec<Process>,
-    pub channels: HashMap<String, Rc<RefCell<ChannelInternal>>>,
-    pub type_env: TypeEnv,
-    pub linear_env: LinearEnv,
-    pub arena: Arena
+pub struct TypeChecker {
+    gamma: Vec<HashMap<String, Type>>,
+    sigma: Vec<String>, // For session types
 }
 
-impl Runtime {
+impl TypeChecker {
     pub fn new() -> Self {
-        Runtime {
-            processes: Vec::new(),
-            channels: HashMap::new(),
-            type_env: TypeEnv::new(),
-            linear_env: LinearEnv::new(),
-            arena: Arena::new(),
+        Self {
+            gamma: vec![HashMap::new()],
+            sigma: vec![HashMap::new()],
         }
     }
 
-    pub fn get_type(&self, name: &str) -> Type {
-        self.type_env
-            .get_type(name)
-            .unwrap_or_else(|| panic!("Undefined type for {}", name))
+    fn gamma_push(&mut self) {
+        self.gamma.push(HashMap::new());
     }
 
-    pub fn type_check(&mut self, term: &Term) -> Result<Type, Box<dyn Error>> {
+    fn gamma_pop(&mut self) {
+        self.gamma.pop();
+    }
+
+    fn gamma_insert(&mut self, var: String, ty: Type) {
+        self.gamma.last_mut().unwrap().insert(var, ty);
+    }
+
+    fn gamma_lookup(&self, x: &str) -> Option<Type> {
+        for scope in self.gamma.iter().rev() {
+            if let Some(ty) = scope.get(x) {
+                return Some(ty.clone());
+            }
+        }
+        None
+    }
+
+    fn sigma_push(&mut self) {
+        self.sigma.push(HashMap::new());
+    }
+
+    fn sigma_pop(&mut self) {
+        self.sigma.pop();
+    }
+
+    fn sigma_insert(&mut self, var: String, ty: Type) {
+        self.sigma.last_mut().unwrap().insert(var, ty);
+    }
+
+    fn sigma_lookup(&self, x: &str) -> Option<Type> {
+        for scope in self.sigma.iter().rev() {
+            if let Some(ty) = scope.get(x) {
+                return Some(ty.clone());
+            }
+        }
+        None
+    }
+
+    pub fn cml(&mut self, term: &CmlTerm) -> Result<Type, Box<dyn Error>> {
+        use CmlTerm::*;
+        use Type::*;
         match term {
-            Term::NewChannel(name, body) => {
-                let body_type = self.type_check(body)?;
-                let is_linear = matches!(body_type, Type::Linear(_));
-                if is_linear {
-                    self.linear_env.insert(name.clone(), (Value::Unit, false))
+            Val(v) => match v {
+                Value::Var(x) => self
+                    .gamma_lookup(x)
+                    .ok_or_else(|| Box::new(UndefinedVariable(x.clone())) as _),
+                Value::Int(_) => Ok(Int),
+                Value::Bool(_) => Ok(Bool),
+                Value::Unit => Ok(Unit),
+                Value::Channel(_) => Err(Box::new(ExpectedChannelType)),
+                Value::Address(_) => Err(Box::new(AddressIsRuntimeOnly)),
+                Value::Label(_) => Ok(Unit),
+                Value::Lambda {
+                    name: _,
+                    param,
+                    param_type,
+                    body,
+                } => {
+                    let param_ty = param_type
+                        .clone()
+                        .ok_or_else(|| Box::new(MissingTypeAnnotation))?;
+                    self.gamma_push();
+                    self.gamma_insert(param.clone(), param_ty.clone());
+                    let body_ty = self.cml(body)?;
+                    self.gamma_pop();
+                    Ok(Function(Box::new(param_ty), Box::new(body_ty)))
                 }
-                let channel_type = Type::Channel(Box::new(body_type));
-                Ok(channel_type)
-            }
+            },
 
-            Term::Send(channel, value) => {
-                let channel_type = self.type_check(channel)?;
-                let value_type = self.type_check(value)?;
-
-                if let Type::Channel(content_type) = channel_type {
-                    if let Type::Session(action) = &*content_type {
-                        if let SessionAction::Send(expected_type) = action.as_ref() {
-                            if &value_type != expected_type {
-                                return Err(Box::new(TypeMismatch(
-                                    value_type,
-                                    expected_type.clone(),
-                                )));
-                            }
-                            return Ok(Type::Unit);
-                        }
+            App(f, a) => {
+                let f_type = self.cml(f)?;
+                let a_type = self.cml(a)?;
+                if let Function(param_type, return_type) = f_type {
+                    if *param_type == a_type {
+                        Ok(*return_type)
+                    } else {
+                        Err(Box::new(FunctionTypeMismatch(*param_type, a_type)))
                     }
-                }
-                Err(Box::new(InvalidSendOperation))
-            }
-
-            Term::Select(channel, label, continuation) => {
-                let channel_type = self.type_check(channel)?;
-                let label_type = if let Some(label_type) = label.get_session_type() {
-                    label_type
-                } else {
-                    return Err(Box::new(ExpectedSessionType));
-                };
-                let continuation_type = self.type_check(continuation)?;
-                if let Type::Channel(content_type) = channel_type {
-                    if let Type::Session(action) = &*content_type {
-                        if let SessionAction::Select(actions) = action.as_ref() {
-                            if !actions.iter().any(|a| a.dual() == label_type) {
-                                return Err(Box::new(InvalidBranchSelection(
-                                    SessionAction::Select(actions.clone()),
-                                    label_type,
-                                )));
-                            }
-                            return Ok(continuation_type);
-                        }
-                    }
-                }
-                Err(Box::new(ExpectedSessionChannel))
-            }
-
-            Term::Receive(channel, var, body) => {
-                let channel_type = self.type_check(channel)?;
-                if let Type::Channel(content_type) = channel_type {
-                    self.type_env
-                        .variables
-                        .insert(var.clone(), *content_type.clone());
-                    self.type_check(body)
-                } else {
-                    Err(Box::new(ExpectedChannelType))
-                }
-            }
-
-            Term::Parallel(p1, p2) => {
-                let type1 = self.type_check(p1)?;
-                let type2 = self.type_check(p2)?;
-                Ok(Type::Par(Box::new(type1), Box::new(type2)))
-            }
-
-            Term::Replicate(process) => {
-                let process_type = self.type_check(process)?;
-                let clone = process_type.clone();
-                Ok(Type::Par(Box::new(process_type), Box::new(clone)))
-            }
-
-            Term::Offer(channel_term, branches) => {
-                let channel_type = self.type_check(channel_term)?;
-                let session_action;
-                match channel_type {
-                    Type::Channel(t) => {
-                        if let Type::Session(action) = &*t {
-                            session_action = action;
-                            let expected_actions = match **session_action {
-                                SessionAction::Branch(ref actions) => actions,
-                                _ => return Err(Box::new(ExpectedBranch)),
-                            };
-
-                            if branches.len() != expected_actions.len() {
-                                return Err(Box::new(BranchCountMismatch(
-                                    branches.len(),
-                                    expected_actions.len(),
-                                )));
-                            }
-
-                            let mut return_types = Vec::new();
-                            for (i, (label, body)) in branches.iter().enumerate() {
-                                let label_action =
-                                    label.get_session_type().ok_or(ExpectedSessionChoice)?;
-
-                                if label_action != expected_actions[i].dual() {
-                                    return Err(Box::new(InvalidBranchSelection(
-                                        expected_actions[i].clone(),
-                                        label_action,
-                                    )));
-                                }
-
-                                let body_type = self.type_check(body)?;
-                                return_types.push(body_type);
-                            }
-
-                            let first_type = return_types.first().ok_or(EmptyBranchList)?;
-                            for t in &return_types {
-                                if t != first_type {
-                                    return Err(Box::new(BranchTypeMismatch(
-                                        first_type.clone(),
-                                        t.clone(),
-                                    )));
-                                }
-                            }
-
-                            Ok(first_type.clone())
-                        } else {
-                            Err(Box::new(ExpectedSessionChannel))
-                        }
-                    }
-                    _ => Err(Box::new(ExpectedSessionChannel)),
-                }
-            }
-
-            Term::Rec(var, body) => {
-                let mut rec_type = Type::Rec(var.clone(), Box::new(Type::Unit));
-                self.type_env
-                    .variables
-                    .insert(var.clone(), rec_type.clone());
-
-                let body_type = self.type_check(body)?;
-
-                if let Type::Rec(_, ref mut inner) = rec_type {
-                    *inner = Box::new(body_type.clone());
-                }
-
-                Ok(body_type)
-            }
-
-            Term::Link(chan1, chan2) => {
-                let t1 = self.type_check(chan1)?;
-                let t2 = self.type_check(chan2)?;
-
-                let (s1, s2) = match (t1.clone(), t2.clone()) {
-                    (Type::Channel(t1), Type::Channel(t2)) => {
-                        if let (Type::Session(s1), Type::Session(s2)) = (&*t1, &*t2) {
-                            (s1.clone(), s2.clone())
-                        } else {
-                            return Err(Box::new(ExpectedChannelType));
-                        }
-                    }
-                    _ => return Err(Box::new(ExpectedChannelType)),
-                };
-
-                if s1 != s2 {
-                    return Err(Box::new(ChannelTypeMismatch(t1, t2)));
-                }
-
-                Ok(Type::Unit)
-            }
-
-            Term::Split(tensor, cont) => {
-                let tensor_type = self.type_check(tensor)?;
-
-                let (t1, t2) = match tensor_type {
-                    Type::Tensor(left, right) => (left, right),
-                    _ => return Err(Box::new(ExpectedTensorType)),
-                };
-
-                let old_env = self.type_env.clone();
-                self.type_env.variables.insert("_left".into(), *t1);
-                self.type_env.variables.insert("_right".into(), *t2);
-
-                let cont_type = self.type_check(cont)?;
-
-                self.type_env = old_env;
-
-                Ok(cont_type)
-            }
-
-            Term::Seq(t1, t2) => {
-                self.type_check(t1)?;
-                let t2_type = self.type_check(t2)?;
-                Ok(t2_type)
-            }
-
-            Term::Promote(term) => {
-                let t = self.type_check(term)?;
-                Ok(Type::OfCourse(Box::new(t)))
-            }
-
-            Term::Derelict(term) => {
-                let t = self.type_check(term)?;
-                match t {
-                    Type::OfCourse(content) => Ok(*content),
-                    _ => Err(Box::new(ExpectedExponentialType)),
-                }
-            }
-
-            Term::Val(value) => {
-                let value_type = match value {
-                    Value::Int(_) => Type::Int,
-                    Value::Bool(_) => Type::Bool,
-                    Value::Unit => Type::Unit,
-                    Value::Channel(_) => Type::Channel(Box::new(Type::Unit)),
-                    _ => return Err(Box::new(ExpectedFunction)),
-                };
-                Ok(value_type)
-            }
-
-            Term::App(f, arg) => {
-                let f_type = self.type_check(f)?;
-                let arg_type = self.type_check(arg)?;
-
-                if let Type::Function(param_type, return_type) = f_type {
-                    if &arg_type != param_type.as_ref() {
-                        return Err(Box::new(FunctionTypeMismatch(*param_type, arg_type)));
-                    }
-                    Ok(*return_type)
                 } else {
                     Err(Box::new(ExpectedFunctionType))
                 }
             }
 
-            Term::Fix(var, body) => {
-                let body_type = self.type_check(body)?;
-                let lambda_type = Type::Function(Box::new(Type::Unit), Box::new(body_type.clone()));
-                self.type_env
-                    .variables
-                    .insert(var.clone(), lambda_type.clone());
-                Ok(body_type)
+            Fix(f, annot, body) => {
+                let (dom, cod) = annot
+                    .clone()
+                    .ok_or_else(|| Box::new(MissingTypeAnnotation))?;
+                self.gamma_push();
+                self.gamma_insert(
+                    f.clone(),
+                    Function(Box::new(dom.clone()), Box::new(cod.clone())),
+                );
+                let body_type = self.cml(body)?;
+                self.gamma_pop();
+                if body_type != cod {
+                    return Err(Box::new(TypeMismatch(body_type, cod.clone())));
+                }
+                Ok(Type::Function(Box::new(dom), Box::new(cod)))
             }
 
-            Term::If(cond, t, f) => {
-                let cond_type = self.type_check(cond)?;
-                if cond_type != Type::Bool {
+            If(cond, t, f) => {
+                let cond_type = self.cml(cond)?;
+                if cond_type != Bool {
                     return Err(Box::new(ExpectedBoolean));
                 }
-                let t_type = self.type_check(t)?;
-                let f_type = self.type_check(f)?;
+                let t_type = self.cml(t)?;
+                let f_type = self.cml(f)?;
                 if t_type != f_type {
                     return Err(Box::new(BranchTypeMismatch(t_type, f_type)));
                 }
                 Ok(t_type)
             }
 
-            Term::Add(lhs, rhs) => {
-                let lhs_type = self.type_check(lhs)?;
-                let rhs_type = self.type_check(rhs)?;
-                if lhs_type != Type::Int || rhs_type != Type::Int {
-                    return Err(Box::new(ExpectedInteger));
-                }
-                Ok(Type::Int)
-            }
-
-            Term::Equal(lhs, rhs) => {
-                let lhs_type = self.type_check(lhs)?;
-                let rhs_type = self.type_check(rhs)?;
-                if lhs_type != rhs_type {
-                    return Err(Box::new(TypeMismatch(lhs_type, rhs_type)));
-                }
-                Ok(Type::Bool)
-            }
-
-            Term::Ref(t) => {
-                let t_type = self.type_check(t)?;
-                Ok(Type::Ref(Box::new(t_type)))
-            }
-
-            Term::Get(t) => {
-                let t_type = self.type_check(t)?;
-                if let Type::Ref(inner_type) = t_type {
-                    Ok(*inner_type)
+            Add(l, r) => {
+                let lt = self.cml(l)?;
+                let rt = self.cml(r)?;
+                if lt == Int && rt == Int {
+                    Ok(Int)
                 } else {
-                    Err(Box::new(ExpectedReferenceType))
+                    Err(Box::new(ExpectedInteger))
                 }
             }
 
-            Term::Set(t1, t2) => {
-                let t1_type = self.type_check(t1)?;
-                let t2_type = self.type_check(t2)?;
-                if let Type::Ref(inner_type) = t1_type {
-                    if &t2_type != inner_type.as_ref() {
-                        return Err(Box::new(TypeMismatch(*inner_type, t2_type)));
+            Equal(l, r) => {
+                let lt = self.cml(l)?;
+                let rt = self.cml(r)?;
+                if lt == Int && rt == Int {
+                    Ok(Bool)
+                } else {
+                    Err(Box::new(ExpectedInteger))
+                }
+            }
+
+            Ref(expr) => {
+                let expr_type = self.cml(expr)?;
+                Ok(RefType(Box::new(expr_type)))
+            }
+
+            Get(expr) => match self.cml(expr)? {
+                RefType(inner_type) => Ok(*inner_type),
+                _ => Err(Box::new(ExpectedReferenceType)),
+            },
+
+            Set(ref_expr, val_expr) => match self.cml(ref_expr)? {
+                RefType(inner) => {
+                    let val_type = self.cml(val_expr)?;
+                    if val_type != *inner {
+                        return Err(Box::new(TypeMismatch(val_type, *inner)));
                     }
-                    Ok(Type::Unit)
-                } else {
-                    Err(Box::new(ExpectedReferenceType))
+                    Ok(Unit)
                 }
+                _ => Err(Box::new(ExpectedReferenceType)),
+            },
+
+            Annot(expr, ty) => {
+                let expr_type = self.cml(expr)?;
+                if &expr_type != ty {
+                    return Err(Box::new(TypeMismatch(expr_type, ty.clone())));
+                }
+                Ok(ty.clone())
             }
 
-            Term::TensorPair(t1, t2) => {
-                let t1_type = self.type_check(t1)?;
-                let t2_type = self.type_check(t2)?;
-                Ok(Type::Tensor(Box::new(t1_type), Box::new(t2_type)))
+            Bottom => Ok(Unit),
+        }
+    }
+
+    pub fn session(&mut self, term: &SessionTerm) -> Result<Type, Box<dyn Error>> {
+        use SessionTerm::*;
+        use Type::*;
+        match term {
+            NewChannel(name, Some(s), body) => {
+                self.gamma_push();
+                self.gamma_insert(
+                    name.clone(),
+                    Channel(Box::new(Session(Box::new(s.clone())))),
+                );
+                let _ = self.session(body)?;
+                self.gamma_pop();
+                Ok(Unit)
             }
 
-            Term::Merge(t1, t2) => {
-                let t1_type = self.type_check(t1)?;
-                let t2_type = self.type_check(t2)?;
-                if let (Type::Tensor(left1, right1), Type::Tensor(left2, right2)) =
-                    (t1_type, t2_type)
+            NewChannel(name, None, _) => Err(Box::new(MissingAnnotationForChannel(name.clone()))),
+
+            Send(channel, value, cont) => {
+                let chan_ty = self.cml(channel)?;
+                let val_ty = self.cml(value)?;
+                // Stable matching: no `box` pattern
+                if let Channel(inner) = &chan_ty
+                    && let Session(sa) = inner.as_ref()
+                    && let SessionAction::SendAction(expected, _cont_s) = &**sa
                 {
-                    if left1 != left2 || right1 != right2 {
-                        return Err(Box::new(TypeMismatch(
-                            Type::Tensor(left1, right1),
-                            Type::Tensor(left2, right2),
+                    if &val_ty != expected {
+                        return Err(Box::new(TypeMismatch(val_ty, expected.clone())));
+                    }
+                    // (Optional) if channel is a plain variable, you could
+                    // shadow it in a new scope with the continuation S.
+                    // We keep it simple here:
+                    let _ = self.session(cont)?;
+                    return Ok(Unit);
+                }
+                Err(Box::new(InvalidSendOperation))
+            }
+
+            Receive(channel, var, cont) => {
+                let channel_type = self.cml(channel)?;
+                if let Channel(inner) = &channel_type
+                    && let Session(sa) = inner.as_ref()
+                    && let SessionAction::ReceiveAction(expected, _cont_s) = &**sa
+                {
+                    self.gamma_push();
+                    self.gamma_insert(var.clone(), expected.clone());
+                    let _ = self.session(cont)?;
+                    self.gamma_pop();
+                    return Ok(Unit);
+                }
+
+                Err(Box::new(ExpectedSessionChannel))
+            }
+
+            Select(channel, label, cont) => {
+                let channel_type = self.cml(channel)?;
+                let lbl = match label {
+                    CmlTerm::Val(Value::Label(s)) => s.clone(),
+                    _ => return Err(Box::new(ExpectedSessionChoice)),
+                };
+                if let Channel(inner) = &channel_type
+                    && let Session(sa) = inner.as_ref()
+                    && let SessionAction::SelectAction(arms) = &**sa
+                {
+                    if let Some((_, _)) = arms.iter().find(|(l, _)| l == &lbl) {
+                        let _ = self.session(cont)?;
+                        return Ok(Unit);
+                    } else {
+                        return Err(Box::new(InvalidBranchSelection(
+                            SessionAction::SelectAction(arms.clone()),
+                            SessionAction::Var(lbl),
                         )));
                     }
-                    Ok(*left1)
-                } else {
-                    Err(Box::new(ExpectedTensorType))
                 }
+
+                Err(Box::new(ExpectedSessionChannel))
             }
 
-            Term::Bottom => Ok(Type::Unit),
-        }
-    }
-
-    pub fn eval_concurrent(&mut self, term: Term) -> Result<(), Box<dyn Error>> {
-        match term {
-            Term::NewChannel(name, body) => {
-                let channel = Rc::new(RefCell::new(ChannelInternal::new(&name)));
-                self.channels.insert(name.clone(), channel.clone());
-                let mut process = Process::new(*body);
-                insert_var(
-                    &mut process.env,
-                    name.clone(),
-                    Value::Channel(channel.clone()),
-                );
-                self.processes.push(process);
-                Ok(())
-            }
-
-            Term::Parallel(p1, p2) => {
-                let (env1, env2) = self.split_linear_env()?;
-                let mut runtime1 = Runtime {
-                    linear_env: env1,
-                    channels: self.channels.clone(),
-                    ..self.clone()
-                };
-
-                let mut runtime2 = Runtime {
-                    linear_env: env2,
-                    channels: self.channels.clone(),
-                    ..self.clone()
-                };
-
-                runtime1.eval_concurrent(*p1)?;
-                runtime2.eval_concurrent(*p2)?;
-                self.merge(runtime1, runtime2)?;
-                Ok(())
-            }
-
-            Term::Replicate(process) => {
-                if !self.linear_env.is_empty() {
-                    return Err(Box::new(CannotReplicate));
-                }
-                let clone = *process.clone();
-                self.eval_concurrent(*process)?;
-                self.eval_concurrent(clone)?;
-                Ok(())
-            }
-
-            _ => {
-                let mut process = Process::new(term);
-                let (_, _) = eval_game(&mut process, &mut self.arena)?;
-                self.track_linear_resources(&process.clone())?;
-                self.processes.push(process);
-                Ok(())
-            }
-        }
-    }
-
-    fn split_linear_env(&self) -> Result<(LinearEnv, LinearEnv), Box<dyn Error>> {
-        let mut left = LinearEnv::new();
-        let mut right = LinearEnv::new();
-
-        for (i, (name, (val, used))) in self.linear_env.clone().values.into_iter().enumerate() {
-            if i % 2 == 0 {
-                left.insert(name.clone(), (val.clone(), used));
-            } else {
-                right.insert(name.clone(), (val.clone(), used));
-            }
-        }
-
-        Ok((left, right))
-    }
-
-    fn check_linearity(&self) -> Result<(), Box<dyn Error>> {
-        if !self.linear_env.is_empty() {
-            return Err(Box::new(EnvNotEmpty(self.linear_env.clone())));
-        }
-        Ok(())
-    }
-
-    fn track_linear_resources(&mut self, process: &Process) -> Result<(), Box<dyn Error>> {
-        for scope in process.env.iter().rev() {
-            for (name, value) in scope {
-                if let Value::Channel(_) = value {
-                    if self.linear_env.is_used(name) {
-                        return Err(Box::new(ChannelAlreadyUsed(name.clone())));
+            Offer(channel, branches) => {
+                let channel_type = self.cml(channel)?;
+                let expected: Vec<(String, SessionAction)> = if let Channel(inner) = &channel_type {
+                    if let Session(sa) = inner.as_ref() {
+                        if let SessionAction::BranchAction(arms) = &**sa {
+                            arms.clone()
+                        } else {
+                            return Err(Box::new(ExpectedBranch));
+                        }
                     } else {
-                        self.linear_env.insert(name.clone(), (value.clone(), true));
+                        return Err(Box::new(ExpectedSessionChannel));
                     }
+                } else {
+                    return Err(Box::new(ExpectedSessionChannel));
+                };
+                if branches.is_empty() {
+                    return Err(Box::new(EmptyBranchSet));
                 }
+                if branches.len() != expected.len() {
+                    return Err(Box::new(BranchCountMismatch(
+                        branches.len(),
+                        expected.len(),
+                    )));
+                }
+
+                let exp_map: HashMap<_, _> = expected.into_iter().collect();
+                let mut ret_tys = Vec::with_capacity(branches.len());
+                for (lbl_term, body) in branches {
+                    let lbl = match lbl_term {
+                        CmlTerm::Val(Value::Label(s)) => s.clone(),
+                        _ => return Err(Box::new(ExpectedSessionChoice)),
+                    };
+
+                    let _next_s = exp_map.get(&lbl).ok_or_else(|| {
+                        Box::new(ValueNotInBranch(lbl_term.clone())) as Box<dyn Error>
+                    })?;
+
+                    let ty = self.session(body)?;
+                    ret_tys.push(ty);
+                }
+
+                let t0 = ret_tys[0].clone();
+                if ret_tys.iter().any(|t| *t != t0) {
+                    return Err(Box::new(BranchTypeMismatch(t0, ret_tys[1].clone())));
+                }
+                Ok(t0)
             }
+
+            Parallel(p1, p2) => {
+                let _ = self.session(p1)?;
+                let _ = self.session(p2)?;
+                Ok(Unit)
+            }
+
+            Replicate(p) => {
+                let _ = self.session(p)?;
+                Ok(Unit)
+            }
+
+            SVar(name) => self
+                .sigma_lookup(name)
+                .ok_or_else(|| Box::new(UndefinedSessionVar(name.clone())) as _),
+
+            SessionTerm::Rec(var, body) => {
+                self.sigma_insert(var);
+                let _ = self.session(body)?;
+                Ok(Unit)
+            }
+
+            Link(c1, c2, cont) => {
+                let t1 = self.cml(c1)?;
+                let t2 = self.cml(c2)?;
+                let (s1, s2) = match (&t1, &t2) {
+                    (Channel(a1), Channel(a2)) => match (a1.as_ref(), a2.as_ref()) {
+                        (Session(s1), Session(s2)) => (s1.clone(), s2.clone()),
+                        _ => return Err(Box::new(ExpectedChannelType)),
+                    },
+                    _ => return Err(Box::new(ExpectedChannelType)),
+                };
+                if !s1.is_dual_of(&s2) {
+                    return Err(Box::new(ChannelTypeMismatch(t1, t2)));
+                }
+                let _ = self.session(cont)?;
+                Ok(Unit)
+            }
+
+            End => Ok(Unit),
         }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Runtime {
+    pub arena: SharedArena,
+}
+
+impl Runtime {
+    pub fn new() -> Self {
+        Runtime {
+            arena: Arc::new(Mutex::new(Arena::new())),
+        }
+    }
+
+    pub fn run(&mut self, term: SessionTerm) -> Result<(), Box<dyn Error + Sync + Send>> {
+        let mut process = Process::new(term);
+        let _ = eval_game(&mut process, &self.arena)?;
         Ok(())
     }
 
-    fn merge_linear_envs(
-        &mut self,
-        env1: LinearEnv,
-        env2: LinearEnv,
-    ) -> Result<(), Box<dyn Error>> {
-        for (name, (_, used)) in env1.values.iter().chain(env2.values.iter()) {
-            if !used {
-                return Err(Box::new(ChannelUnused(name.clone())));
-            }
-        }
-
-        let mut merged = LinearEnv::new();
-        for (name, (val, used)) in env1.values.into_iter().chain(env2.values.into_iter()) {
-            merged.insert(name.clone(), (val.clone(), used));
-        }
-
-        self.linear_env = merged;
-        Ok(())
-    }
-
-    fn merge(
-        &mut self,
-        mut runtime1: Runtime,
-        mut runtime2: Runtime,
-    ) -> Result<(), Box<dyn Error>> {
-        runtime1.check_linearity()?;
-        runtime2.check_linearity()?;
-
-        for (name, chan) in runtime1.channels.drain() {
-            self.channels.entry(name).or_insert(chan);
-        }
-        for (name, chan) in runtime2.channels.drain() {
-            self.channels.entry(name).or_insert(chan);
-        }
-
-        self.processes.extend(runtime1.processes);
-        self.processes.extend(runtime2.processes);
-
-        Ok(())
-    }
-
-    fn eval_pure(&mut self, term: Term) -> Result<Value, Box<dyn Error>> {
-        let mut dummy = Process::new(term);
-        let (val, _) = eval_game(&mut dummy, &mut self.arena)?;
-        Ok(val)
-    }
-
-    pub fn execute(&mut self) -> Result<Value, Box<dyn Error>> {
-        while !self.processes.is_empty() {
-            let mut process = self.processes.remove(0);
-
-            let (result, new_arena) = eval_game(&mut process, &mut self.arena)?;
-
-            match process.term {
-                Term::Parallel(_, _) => self.handle_parallel(process)?,
-                Term::Link(_, _) => self.handle_link(process)?,
-                _ => self.handle_final_result(process, result)?
-            }
-
-            self.arena = new_arena;
-        }
-
-        self.verify_final_state()?;
-        Ok(Value::Unit)
-    }
-
-    fn handle_parallel(&mut self, process: Process) -> Result<(), Box<dyn Error>> {
-        let (left, right) = process.split_parallel()?;
-        self.processes.push(left);
-        self.processes.push(right);
-        Ok(())
-    }
-
-    fn verify_final_state(&self) -> Result<(), Box<dyn Error>> {
-        for (name, (_, used)) in &self.linear_env.values {
-            if !used {
-                return Err(Box::new(ChannelUnused(name.clone())));
-            }
-        }
-
-        for channel in self.channels.values() {
-            if !channel.borrow().queue.is_empty() {
-                return Err(Box::new(ChannelPending(channel.borrow().name.clone())));
-            }
-        }
-
-        Ok(())
-    }
-
-    fn validate_step(self, process: &Process, channel: &Rc<RefCell<ChannelInternal>>) -> Result<(), Box<dyn Error>> {
-        if channel.borrow().restricted && self.linear_env.is_used(&channel.borrow().name) {
-            return Err(Box::new(ChannelAlreadyUsed(
-                channel.borrow().name.clone(),
-            )));
-        }
-
-        if let Some(action) = process.current_session_action() {
-            if !channel.borrow().machine.current.is_dual_of(&action) {
-                return Err(Box::new(DualityMismatch(
-                    channel.borrow().machine.current.clone(),
-                    action.clone(),
-                )));
-            }
-        }
-
-        if let Some((current_node, parent_node)) = process.get_arena_nodes() {
-            self.arena.validate_justification(current_node, Some(parent_node))?; 
-        }
-
-        Ok(())
+    pub fn arena_dot(&self) -> String {
+        let ar = self.arena.lock().unwrap();
+        ar.to_dot()
     }
 }

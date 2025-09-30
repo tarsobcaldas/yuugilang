@@ -1,6 +1,5 @@
 use crate::channel::SessionAction;
-use crate::syntax::{LinearEnv, Type, Value};
-use LinearError::*;
+use crate::syntax::{CmlTerm, Type};
 use MemoryError::*;
 use SessionError::*;
 use SyntaxError::*;
@@ -12,6 +11,8 @@ pub enum SyntaxError {
     UndefinedVariable(String),
     TypeMismatch(Type, Type),
     BranchTypeMismatch(Type, Type),
+    MissingTypeAnnotation,
+    MissingAnnotationForChannel(String),
     ConcurrentAccess(String),
     UndefinedType(String),
     UnsportedValueType,
@@ -22,6 +23,7 @@ pub enum SyntaxError {
     ExpectedSessionChoice,
     ExpectedInteger,
     ExpectedFunction,
+    ExpectedRecursiveLambda,
     ExpectedExponential,
     FunctionTypeMismatch(Type, Type),
     ExpectedFunctionType,
@@ -34,25 +36,10 @@ pub enum SyntaxError {
     ExpectedBranch,
     ExpectedPair,
     InvalidParallelTerm,
-    EmptyBranchList,
-    ValueNotInBranch(Value),
+    EmptyBranchSet,
+    ValueNotInBranch(CmlTerm),
+    AddressIsRuntimeOnly,
     NonPure,
-}
-
-#[derive(Debug)]
-pub enum LinearError {
-    IncorrectUses(String),
-    IncorrectSessionVariableUses(String),
-    ChannelAlreadyUsed(String),
-    ChannelNotInEnv(String),
-    ChannelUnused(String),
-    ChannelPending(String),
-    ChannelHasMultipleMessages(String),
-    CannotReplicate,
-    CannotSplitChannelBetweenProcess,
-    CannotComposeTypes(Type, Type),
-    EnvNotEmpty(LinearEnv),
-    InvalidSplit(Value),
 }
 
 #[derive(Debug)]
@@ -70,6 +57,8 @@ pub enum SessionError {
     InvalidBranchSelection(SessionAction, SessionAction),
     BranchCountMismatch(usize, usize),
     ExpectedSendOrReceive,
+    ExpectedSelect,
+    ExpectedOffer,
     ProtocolDoesntAllowOffer,
     ProtocolDoesntAllowSelect,
     InvalidSendOperation,
@@ -83,6 +72,10 @@ pub enum SessionError {
     StackMismatch(usize, usize),
     InvalidRecursion(String),
     IncompleteSession(String, SessionAction),
+    ChannelPending(String),
+    DisconnectedChannel(String),
+    InvalidBranchLabel(String),
+    UndefinedSessionVar(String),
 }
 
 #[derive(Debug)]
@@ -91,17 +84,93 @@ pub enum ArenaError {
     InvalidNode(usize),
     InvalidPlayerSequence(usize),
     OrphanNode(usize),
+    MissingCausalParent
+}
+
+#[derive(Debug)]
+pub enum ParserError {
+    UnexpectedEof {
+        file: String,
+        line: usize,
+        column: usize
+    },
+    UnexpectedToken {
+        file: String,
+        expected: String,
+        found: String,
+        line: usize,
+        column: usize
+    },
+    TrailingInput {
+        file: String,
+        found: String,
+        line: usize,
+        column: usize
+    },
+    DuplicateLabel {
+        file: String,
+        label: String,
+        line: usize,
+        column: usize
+    },
+    EmptyBranchSet {
+        file: String,
+        line: usize,
+        column: usize
+    },
+    InvalidIntLiteral{
+        file: String,
+        text: String,
+        line: usize,
+        column: usize
+    },
+    ExpectedIdent {
+        file: String,
+        what: &'static str,
+        line: usize,
+        column: usize
+    },
+    ExpectedLabel {
+        file: String,
+        line: usize,
+        column: usize
+    },
+    ExpectedComma {
+        file: String,
+        line: usize,
+        column: usize
+    },
+    ExpectedCommType {
+        file: String,
+        line: usize,
+        column: usize
+    },
+    ExpectedEqual {
+        file: String,
+        line: usize,
+        column: usize
+    },
+    LexError{
+        file: String,
+        msg: String,
+        line: usize,
+        column: usize
+    },
+    IoError {
+        file: String,
+        msg: String
+    },
 }
 
 impl Error for SyntaxError {}
 
 impl Error for MemoryError {}
 
-impl Error for LinearError {}
-
 impl Error for SessionError {}
 
 impl Error for ArenaError {}
+
+impl Error for ParserError {}
 
 impl Display for SyntaxError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -145,11 +214,15 @@ impl Display for SyntaxError {
             ExpectedExponentialType => write!(f, "Expected an exponential type"),
             ExpectedBranch => write!(f, "Expected a branch"),
             ExpectedPair => write!(f, "Expected a pair"),
-            EmptyBranchList => write!(f, "Empty branch list"),
+            EmptyBranchSet => write!(f, "Empty branch list"),
             ValueNotInBranch(value) => write!(f, "Value {} not in branch", value),
             UndefinedType(name) => write!(f, "Undefined type: {}", name),
             NonPure => write!(f, "Trying to evaluate a non-pure term as pure"),
             InvalidParallelTerm => write!(f, "Invalid parallel term"),
+            MissingTypeAnnotation => write!(f, "Missing type annotation"),
+            MissingAnnotationForChannel(name) => write!(f, "Missing type annotation for channel: {}", name),
+            AddressIsRuntimeOnly => write!(f, "Address values are only available at runtime"),
+            ExpectedRecursiveLambda => write!(f, "Expected a recursive lambda"),
         }
     }
 }
@@ -161,31 +234,6 @@ impl Display for MemoryError {
             ChannelNotDefined(name) => write!(f, "Channel '{}' not defined", name),
             EmptyChannel(name) => write!(f, "Channel {} is empty", name),
             AddressNotFound(loc) => write!(f, "Address {} not found", loc),
-        }
-    }
-}
-
-impl Display for LinearError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        match self {
-            IncorrectUses(var) => write!(f, "Linear variable {} must be used exactly once", var),
-            IncorrectSessionVariableUses(var) => {
-                write!(f, "Session variable '{}' must be used exactly once", var)
-            }
-            ChannelAlreadyUsed(name) => write!(f, "Channel {} already used!", name),
-            ChannelNotInEnv(name) => write!(f, "Linear channel {} not in environment", name),
-            ChannelUnused(name) => write!(f, "Linear channel {} unused", name),
-            ChannelPending(name) => write!(f, "Linear channel {} has a pending message", name),
-            ChannelHasMultipleMessages(name) => {
-                write!(f, "Linear channel {} has more than one message", name)
-            }
-            CannotReplicate => write!(f, "Cannot replicate in linear context"),
-            CannotSplitChannelBetweenProcess => {
-                write!(f, "Cannot split linear channels between processes")
-            }
-            CannotComposeTypes(t1, t2) => write!(f, "Cannot compose types {} and {}", t1, t2),
-            EnvNotEmpty(env) => write!(f, "Linear environment not empty: {:#?}", env),
-            InvalidSplit(value) => write!(f, "Invalid split: {}", value),
         }
     }
 }
@@ -233,6 +281,12 @@ impl Display for SessionError {
             InvalidRecursion(name) => write!(f, "Invalid recursion: {}", name),
             CouldntFindPartner(name) => write!(f, "Couldn't find partner for {}", name),
             IncompleteSession(name, current) => write!(f, "Incomplete session {}: {:?}", name, current),
+            ChannelPending(name) => write!(f, "Channel {} is pending", name),
+            DisconnectedChannel(name) => write!(f, "Channel {} is disconnected", name),
+            InvalidBranchLabel(label) => write!(f, "Invalid branch label: {}", label),
+            ExpectedOffer => write!(f, "Expected an offer action"),
+            ExpectedSelect => write!(f, "Expected a select action"),
+            UndefinedSessionVar(name) => write!(f, "Undefined session variable: {}", name),
         }
     }
 }
@@ -240,11 +294,58 @@ impl Display for SessionError {
 
 impl Display for ArenaError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        use ArenaError::*;
         match self {
             InvalidJustification => write!(f, "Invalid justification"),
             InvalidNode(id) => write!(f, "Invalid node: {}", id),
             InvalidPlayerSequence(id) => write!(f, "Invalid player sequence at node {}", id),
             OrphanNode(id) => write!(f, "Orphan node: {}", id),
+            MissingCausalParent => write!(f, "Missing causal parent"),
         }
     }
 }
+
+impl Display for ParserError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        use ParserError::*;
+        match self {
+            UnexpectedEof { file, line, column } =>
+                write!(f, "{file}:{line}:{column}: unexpected end of input"),
+            UnexpectedToken { expected, found, file, line, column } =>
+                write!(f, "{file}:{line}:{column}: expected {expected}, found {found}"),
+            TrailingInput { found, file, line, column } =>
+                write!(f, "{file}:{line}:{column}: trailing input starting at {found}"),
+            DuplicateLabel { label, file, line, column } =>
+                write!(f, "{file}:{line}:{column}: duplicate label `{label}`"),
+            EmptyBranchSet { file, line, column } =>
+                write!(f, "{file}:{line}:{column}: empty branch set"),
+            InvalidIntLiteral { text, file, line, column } =>
+                write!(f, "{file}:{line}:{column}: invalid integer literal `{text}`"),
+            ExpectedIdent { what, file, line, column } =>
+                write!(f, "{file}:{line}:{column}: expected {what}"),
+            ExpectedLabel { file, line, column } =>
+                write!(f, "{file}:{line}:{column}: expected a label"),
+            ExpectedComma { file, line, column } =>
+                write!(f, "{file}:{line}:{column}: expected a ',' between channel and argument"),
+            ExpectedCommType { file, line, column } =>
+                write!(f, "{file}:{line}:{column}: expected a <Type> after send/receive"),
+            ExpectedEqual { file, line, column } =>
+                write!(f, "{file}:{line}:{column}: expected '='"),
+            LexError { msg, file, line, column } =>
+                write!(f, "{file}:{line}:{column}: {msg}"),
+            IoError { file, msg } =>
+                write!(f, "{file}: {msg}"),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Anyhow(pub &'static str);
+
+impl Error for Anyhow {}
+impl Display for Anyhow {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+

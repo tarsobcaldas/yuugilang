@@ -1,13 +1,11 @@
 use crate::{
     channel::{ChannelInternal, SessionAction},
-    error::{
-        LinearError::{self, *},
-        MemoryError::{self, *},
-        SyntaxError::{self, *},
-    },
+    error::MemoryError::{self, *},
 };
 use std::{
-    cell::RefCell, collections::HashMap, error::Error, fmt::{Display, Formatter}, rc::Rc
+    collections::HashMap,
+    fmt::{Display, Formatter},
+    sync::{Arc, Mutex},
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -15,17 +13,9 @@ pub enum Type {
     Unit,
     Int,
     Bool,
-    Ref(Box<Type>),
+    RefType(Box<Type>),
     Function(Box<Type>, Box<Type>),
     Channel(Box<Type>),
-    Linear(Box<Type>),
-    Tensor(Box<Type>, Box<Type>),
-    Par(Box<Type>, Box<Type>),
-    With(Box<Type>, Box<Type>),
-    Plus(Box<Type>, Box<Type>),
-    OfCourse(Box<Type>),
-    WhyNot(Box<Type>),
-    Entails(Box<Type>, Box<Type>),
     Session(Box<SessionAction>),
     Rec(String, Box<Type>),
 }
@@ -37,156 +27,182 @@ impl std::fmt::Display for Type {
             Unit => write!(f, "0"),
             Int => write!(f, "Int"),
             Bool => write!(f, "Bool"),
-            Ref(t) => write!(f, "Ref<{}>", t),
-            Function(t1, t2) => write!(f, "({} -> {})", t1, t2),
-            Channel(t) => write!(f, "Channel<{}>", t),
-            Linear(t) => write!(f, "Linear<{}>", t),
-            Tensor(t1, t2) => write!(f, "({} ⊗ {})", t1, t2),
-            Par(t1, t2) => write!(f, "({} ⅋ {})", t1, t2),
-            With(t1, t2) => write!(f, "({} & {})", t1, t2),
-            Plus(t1, t2) => write!(f, "({} ⊕  {})", t1, t2),
-            OfCourse(t) => write!(f, "!{}", t),
-            WhyNot(t) => write!(f, "?{}", t),
-            Entails(t1, t2) => write!(f, "({} −∘ {})", t1, t2),
-            Session(a) => write!(f, "Session({:?})", a),
-            Rec(var, t) => write!(f, "rec {}. {}", var, t),
+            RefType(t) => write!(f, "Ref<{t}>"),
+            Function(t1, t2) => write!(f, "({t1} -> {t2})"),
+            Channel(t) => write!(f, "Channel<{t}>"),
+            Session(a) => write!(f, "Session({a:?})"),
+            Rec(var, t) => write!(f, "rec {var}. {t}"),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum Value {
     Unit,
     Var(String),
-    Label(String),
-    Lambda(String, Box<Term>),
-    Int(i32),
+    Lambda {
+        name: Option<String>,
+        param: String,
+        param_type: Option<Type>,
+        body: Box<CmlTerm>,
+    },
+    Int(i64),
     Address(usize),
     Bool(bool),
-    Pair(Box<Value>, Box<Value>),
-    OfCourse(Box<Value>),
-    WhyNot(Box<Value>),
-    Channel(Rc<RefCell<ChannelInternal>>),
-    SessionChoice(String, Rc<RefCell<ChannelInternal>>),
+    Label(String),
+    Channel(Arc<Mutex<ChannelInternal>>),
+}
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        use Value::*;
+        match (self, other) {
+            (Unit, Unit) => true,
+            (Var(n1), Var(n2)) => n1 == n2,
+            (
+                Lambda {
+                    name: s1,
+                    param: p1,
+                    param_type: t1,
+                    body: b1,
+                },
+                Lambda {
+                    name: s2,
+                    param: p2,
+                    param_type: t2,
+                    body: b2,
+                },
+            ) => {
+                if let (Some(t1), Some(t2)) = (t1, t2) {
+                    s1 == s2 && p1 == p2 && t1 == t2 && b1 == b2
+                } else {
+                    s1 == s2 && p1 == p2 && b1 == b2
+                }
+            }
+            (Int(i1), Int(i2)) => i1 == i2,
+            (Address(a1), Address(a2)) => a1 == a2,
+            (Bool(b1), Bool(b2)) => b1 == b2,
+            (Label(l1), Label(l2)) => l1 == l2,
+            (Channel(c1), Channel(c2)) => Arc::ptr_eq(c1, c2),
+            _ => false,
+        }
+    }
 }
 
 impl Display for Value {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         use Value::*;
         match self {
-            Var(name) => write!(f, "{}", name),
-            Lambda(param, body) => write!(f, "λ {}. {}", param, body),
-            Address(addr) => write!(f, "Addr({})", addr),
-            Label(label) => write!(f, "Label({})", label),
-            Int(i) => write!(f, "{}", i),
-            Bool(b) => write!(f, "{}", b),
-            Unit => write!(f, "()"),
-            Pair(left, right) => write!(f, "({}, {})", left, right),
-            OfCourse(value) => write!(f, "!{}", value),
-            WhyNot(value) => write!(f, "?{}", value),
-            Channel(internal) => write!(f, "Channel({})", internal.borrow().name),
-            SessionChoice(label, internal) => {
-                write!(
-                    f,
-                    "SessionChoice({}) on Channel({})",
-                    label,
-                    internal.borrow().name
-                )
+            Var(name) => write!(f, "{name}"),
+            Lambda {
+                name: self_name,
+                param,
+                param_type,
+                body,
+            } => {
+                if let Some(t) = param_type {
+                    write!(f, "(rec {self_name}. λ {param}: {t}. {body})")
+                } else {
+                    write!(f, "(rec {self_name}. λ {param}. {body})")
+                }
             }
-        }
-    }
-}
-
-impl Value {
-    pub fn get_type(&self) -> Result<Type, SyntaxError> {
-        use Value::*;
-        match self {
-            Var(name) => Err(UndefinedVariable(name.clone())),
-            Lambda(_, _) => Ok(Type::Function(Box::new(Type::Unit), Box::new(Type::Unit))),
-            Address(_) => Ok(Type::Ref(Box::new(Type::Unit))),
-            Int(_) => Ok(Type::Int),
-            Bool(_) => Ok(Type::Bool),
-            Unit => Ok(Type::Unit),
-            Channel(_) => Ok(Type::Channel(Box::new(Type::Unit))),
-            _ => Ok(Type::Unit),
-        }
-    }
-
-    pub fn get_session_type(&self) -> Option<SessionAction> {
-        match self {
-            Value::SessionChoice(_, channel) => Some(channel.borrow().machine.current.clone()),
-            _ => None,
+            Address(addr) => write!(f, "Addr({addr})"),
+            Int(i) => write!(f, "{i}"),
+            Bool(b) => write!(f, "{b}"),
+            Unit => write!(f, "()"),
+            Channel(internal) => write!(f, "Channel({})", internal.lock().unwrap().name),
+            Label(label) => {
+                write!(f, "Label({label})",)
+            }
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum Term {
-    Val(Value),
-    App(Box<Term>, Box<Term>),
-    Fix(String, Box<Term>),
+pub enum CmlTerm {
     Bottom,
-    If(Box<Term>, Box<Term>, Box<Term>),
-    Add(Box<Term>, Box<Term>),
-    Equal(Box<Term>, Box<Term>),
-    Get(Box<Term>),
-    Set(Box<Term>, Box<Term>),
-    Ref(Box<Term>),
-    NewChannel(String, Box<Term>),
-    Send(Box<Term>, Box<Term>),
-    Receive(Box<Term>, String, Box<Term>),
-    Parallel(Box<Term>, Box<Term>),
-    Replicate(Box<Term>),
-    Select(Box<Term>, Value, Box<Term>),
-    Offer(Box<Term>, Vec<(Value, Box<Term>)>),
-    Rec(String, Box<Term>),
-    Link(Box<Term>, Box<Term>),
-    TensorPair(Box<Term>, Box<Term>),
-    Split(Box<Term>, Box<Term>),
-    Merge(Box<Term>, Box<Term>),
-    Seq(Box<Term>, Box<Term>),
-    Promote(Box<Term>),
-    Derelict(Box<Term>),
+    Val(Value),
+    App(Box<CmlTerm>, Box<CmlTerm>),
+    Fix(String, Option<(Type, Type)>, Box<CmlTerm>),
+    If(Box<CmlTerm>, Box<CmlTerm>, Box<CmlTerm>),
+    Add(Box<CmlTerm>, Box<CmlTerm>),
+    Equal(Box<CmlTerm>, Box<CmlTerm>),
+    Get(Box<CmlTerm>),
+    Set(Box<CmlTerm>, Box<CmlTerm>),
+    Ref(Box<CmlTerm>),
+    Annot(Box<CmlTerm>, Type),
 }
 
-impl Display for Term {
+#[derive(Debug, Clone, PartialEq)]
+pub enum SessionTerm {
+    NewChannel(String, Option<SessionAction>, Box<SessionTerm>),
+    Send(CmlTerm, CmlTerm, Box<SessionTerm>),
+    Receive(CmlTerm, String, Box<SessionTerm>),
+    Select(CmlTerm, CmlTerm, Box<SessionTerm>),
+    Offer(CmlTerm, Vec<(CmlTerm, Box<SessionTerm>)>),
+    Parallel(Box<SessionTerm>, Box<SessionTerm>),
+    SVar(String),
+    Replicate(Box<SessionTerm>),
+    Rec(String, Box<SessionTerm>),
+    Link(CmlTerm, CmlTerm, Box<SessionTerm>),
+    End,
+}
+
+impl Display for CmlTerm {
     fn fmt(&self, fmt: &mut Formatter<'_>) -> std::fmt::Result {
-        use Term::*;
+        use CmlTerm::*;
         match self {
-            Val(v) => write!(fmt, "{}", v),
-            App(t1, t2) => write!(fmt, "apply ({}) ({})", t1, t2),
-            Fix(var, body) => write!(fmt, "fix {} ({})", var, body),
+            Val(v) => write!(fmt, "{v}"),
+            App(t1, t2) => write!(fmt, "apply ({t1}) ({t2})"),
+            Fix(var, opt_type, body) => {
+                if let Some((param_type, ret_type)) = opt_type {
+                    write!(fmt, "fix {var}: ({param_type} -> {ret_type}). ({body})")
+                } else {
+                    write!(fmt, "fix {var}. ({body})")
+                }
+            }
             Bottom => write!(fmt, "⊥"),
-            If(cond, t, f) => write!(fmt, "if ({}) then ({}) else ({})", cond, t, f),
-            Add(lhs, rhs) => write!(fmt, "({}) + ({})", lhs, rhs),
-            Equal(lhs, rhs) => write!(fmt, "({}) == ({})", lhs, rhs),
-            Get(t) => write!(fmt, "get ({})", t),
-            Set(t1, t2) => write!(fmt, "set ({}) ({})", t1, t2),
-            Ref(t) => write!(fmt, "ref ({})", t),
-            NewChannel(name, body) => write!(fmt, "new ({}) ({})", name, body),
-            Send(t1, t2) => write!(fmt, "({}) !> ({})", t1, t2),
-            Receive(t1, name, body) => write!(fmt, "({}) <({})> ({})", t1, name, body),
-            Parallel(t1, t2) => write!(fmt, "({}) || ({})", t1, t2),
-            Replicate(t) => write!(fmt, "repl({})", t),
-            Select(channel, label, body) => {
-                write!(fmt, "select {} on {} in {}", label, channel, body)
+            If(cond, t, f) => write!(fmt, "if ({cond}) then ({t}) else ({f})"),
+            Add(lhs, rhs) => write!(fmt, "({lhs}) + ({rhs})"),
+            Equal(lhs, rhs) => write!(fmt, "({lhs}) == ({rhs})"),
+            Get(t) => write!(fmt, "get ({t})"),
+            Set(t1, t2) => write!(fmt, "set ({t1}) ({t2})"),
+            Ref(t) => write!(fmt, "ref ({t})"),
+            Annot(t, ty) => write!(fmt, "({t} : {ty})"),
+        }
+    }
+}
+
+impl Display for SessionTerm {
+    fn fmt(&self, fmt: &mut Formatter<'_>) -> std::fmt::Result {
+        use SessionTerm::*;
+        match self {
+            NewChannel(name, opt_sa, body) => {
+                if let Some(sa) = opt_sa {
+                    write!(fmt, "new {name}: {sa} in {body}")
+                } else {
+                    write!(fmt, "new {name} in {body}")
+                }
+            }
+            Send(t1, t2, cont) => write!(fmt, "({t1}) !> ({t2}).{cont}"),
+            Receive(t1, name, cont) => write!(fmt, "({t1}) <({name})>.{cont}"),
+            Parallel(t1, t2) => write!(fmt, "({t1}) || ({t2})"),
+            Replicate(t) => write!(fmt, "repl({t})"),
+            Select(channel, label, cont) => {
+                write!(fmt, "select {label} on {channel}.{cont}")
             }
             Offer(channel, branches) => {
                 let branches_str = branches
                     .iter()
-                    .map(|(val, term)| format!("{} => {}", val, term))
+                    .map(|(val, term)| format!("{val} => {term}"))
                     .collect::<Vec<_>>()
                     .join(", ");
-                write!(fmt, "offer {} {{ {} }}", channel, branches_str)
+                write!(fmt, "offer {channel} {{ {branches_str} }}")
             }
+            SVar(name) => write!(fmt, "{name}"),
             Rec(name, body) => write!(fmt, "rec {} ({})", name.clone(), body),
-            Link(t1, t2) => write!(fmt, "{} <-> {}", t1, t2),
-            TensorPair(t1, t2) => write!(fmt, "{} ⊗  {}", t1, t2),
-            Split(t1, t2) => write!(fmt, "({}.{})", t1, t2),
-            Merge(t1, t2) => write!(fmt, "({} ⅋ {})", t1, t2),
-            Seq(t1, t2) => write!(fmt, "({}; {})", t1, t2),
-            Promote(t) => write!(fmt, "!{}", t),
-            Derelict(t) => write!(fmt, "{}", t),
+            Link(t1, t2, cont) => write!(fmt, "{t1} <-> {t2}.{cont}"),
+            End => write!(fmt, "0"),
         }
     }
 }
@@ -249,110 +265,5 @@ impl Memory {
         }
         self.heap[addr] = value;
         Ok(())
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct TypeEnv {
-    pub variables: HashMap<String, Type>,
-    pub channels: HashMap<String, Type>,
-}
-
-impl TypeEnv {
-    pub fn new() -> Self {
-        TypeEnv {
-            variables: HashMap::new(),
-            channels: HashMap::new(),
-        }
-    }
-
-    pub fn get_type(&self, name: &str) -> Option<Type> {
-        self.variables
-            .get(name)
-            .or_else(|| self.channels.get(name))
-            .cloned()
-    }
-
-    pub fn mark_linear(&mut self, name: &str) {
-        if let Some(t) = self.variables.get_mut(name) {
-            *t = Type::Linear(Box::new(t.clone()));
-        }
-        if let Some(t) = self.channels.get_mut(name) {
-            *t = Type::Linear(Box::new(t.clone()));
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct LinearEnv {
-    pub values: HashMap<String, (Value, bool)>,
-}
-
-impl LinearEnv {
-    pub fn new() -> Self {
-        LinearEnv {
-            values: HashMap::new(),
-        }
-    }
-
-    pub fn use_var(&mut self, name: &str) -> Value {
-        let (val, used) = self.values.get_mut(name).unwrap();
-        if *used {
-            panic!("Variable {} is used more than once!", name);
-        }
-        *used = true;
-        val.clone()
-    }
-
-    pub fn check_unused(&self) {
-        for (name, (_, used)) in &self.values {
-            if !used {
-                panic!("Variable {} is unused!", name);
-            }
-        }
-    }
-
-    pub fn split(&self) -> Result<(LinearEnv, LinearEnv), Box<dyn Error>> {
-        let mut left = LinearEnv::new();
-        let mut right = LinearEnv::new();
-
-        for (name, (value, used)) in &self.values {
-            if *used {
-                return Err(Box::new(IncorrectUses(name.clone())));
-            }
-
-            if let Value::Pair(v1, v2) = value {
-                left.insert(format!("{}.left", name), (*v1.clone(), false));
-                right.insert(format!("{}.right", name), (*v2.clone(), false));
-            } else {
-                return Err(Box::new(InvalidSplit(value.clone())));
-            }
-        }
-
-        Ok((left, right))
-    }
-
-    pub fn is_used(&self, name: &str) -> bool {
-        self.values.get(name).is_some_and(|(_, used)| *used)
-    }
-
-    pub fn insert(&mut self, name: String, value: (Value, bool)) {
-        self.values.insert(name, value);
-    }
-
-    pub fn remove(&mut self, name: &str) {
-        self.values.remove(name);
-    }
-
-    pub fn is_linear(&self, name: &str) -> bool {
-        self.values.get(name).is_some_and(|(_, used)| *used)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.values.is_empty()
-    }
-
-    pub fn contains(&self, name: &str) -> bool {
-        self.values.contains_key(name)
     }
 }

@@ -1,18 +1,17 @@
 use crate::{
     error::{
-        LinearError::*,
         MemoryError::*,
         SessionError::{self, *},
-        SyntaxError::{self, *},
+        SyntaxError::*,
     },
-    runtime::Process,
-    syntax::{Term, Type, Value},
+    game_semantics::Process,
+    syntax::{CmlTerm, SessionTerm, Type, Value},
 };
 use std::{
-    cell::RefCell,
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     error::Error,
-    rc::{Rc, Weak},
+    fmt::{Display, Formatter},
+    sync::{Arc, Mutex, Weak},
 };
 
 #[derive(Debug, Clone, Default)]
@@ -20,7 +19,7 @@ pub struct ChannelInternal {
     pub name: String,
     pub queue: VecDeque<Value>,
     pub machine: ProtocolMachine,
-    pub linked_to: Option<Weak<RefCell<ChannelInternal>>>,
+    pub linked_to: Option<Weak<Mutex<ChannelInternal>>>,
     pub composed: bool,
     pub restricted: bool,
     pub creation_node: Option<usize>,
@@ -94,107 +93,225 @@ impl ChannelInternal {
         }
     }
 
-    pub fn send(&mut self, value: Value) -> Result<(), Box<dyn Error>> {
-        let value_type = value.get_type()?;
-        let action = SessionAction::Send(value_type);
+    pub fn send(chan: &Arc<Mutex<ChannelInternal>>, value: Value) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let mut c = chan.lock().unwrap();
+        let expected_type = c.machine.current.expected_type()?;
 
-        if self.composed {
-            if let Some(linked) = &self.linked_to {
-                if let Some(linked) = linked.upgrade() {
-                    self.machine
-                        .linked_transition(action, &mut linked.borrow_mut().machine)?;
-                    let mut linked = linked.borrow_mut();
-                    linked.queue.push_back(value.clone());
-                    return Ok(());
-                }
-            } else {
-                return Err(Box::new(CouldntFindPartner(self.name.clone())));
+        match &c.machine.current {
+            SessionAction::SendAction(t, _) if *t == expected_type => {}
+            SessionAction::SendAction(t, _) => {
+                return Err(Box::new(TypeMismatch(expected_type, t.clone())));
             }
-        }
-
-        self.machine.transition(action)?;
-        self.queue.push_back(value);
-        Ok(())
-    }
-
-    pub fn receive(&mut self) -> Result<Value, Box<dyn Error>> {
-        use SessionAction::*;
-
-        let expected_type = self.machine.current.expected_type()?;
-        self.machine.transition(Receive(expected_type.clone()))?;
-        let value = self
-            .queue
-            .pop_front()
-            .ok_or(EmptyChannel(self.name.clone()))?;
-        Ok(value)
-    }
-
-    pub fn mark_composed(&mut self, other: &Weak<RefCell<ChannelInternal>>) {
-        self.composed = true;
-        self.linked_to = Some(other.clone());
-    }
-
-    pub fn handle_select(
-        channel: &RefCell<ChannelInternal>,
-        label: Value,
-        continuation: Term,
-        process: &mut Process,
-    ) -> Result<(), Box<dyn Error>> {
-        let protocol_state = channel.borrow().machine.current.clone();
-        let mut chan = channel.borrow_mut();
-
-        let session_type = if let Some(session_type) = label.get_session_type() {
-            session_type
-        } else {
-            return Err(Box::new(ExpectedSessionChoice));
-        };
-
-        if let SessionAction::Select(actions) = &protocol_state {
-            if !actions.contains(&session_type) {
-                return Err(Box::new(InvalidBranchSelection(
-                    session_type,
-                    protocol_state,
+            other => {
+                return Err(Box::new(InvalidTransition(
+                    other.clone(),
+                    SessionAction::End,
                 )));
             }
         }
 
-        chan.send(label)?;
+        let peer_action = c.machine.current.dual();
+
+        if c.composed {
+            let peer_arc = c
+                .linked_to
+                .as_ref()
+                .and_then(|w| w.upgrade())
+                .ok_or_else(|| Box::new(DisconnectedChannel(c.name.clone())))?;
+
+            drop(c);
+
+            let (first, second) = if Arc::as_ptr(chan) <= Arc::as_ptr(&peer_arc) {
+                (chan.clone(), peer_arc.clone())
+            } else {
+                (peer_arc.clone(), chan.clone())
+            };
+
+            let mut c1 = first.lock().unwrap();
+            let mut c2 = second.lock().unwrap();
+
+            let (c_guard, peer_guard) = if Arc::as_ptr(chan) <= Arc::as_ptr(&peer_arc) {
+                (&mut c1, &mut c2)
+            } else {
+                (&mut c2, &mut c1)
+            };
+
+            c_guard
+                .machine
+                .linked_transition(peer_action.clone(), &mut peer_guard.machine)?;
+
+            peer_guard.queue.push_back(value);
+            return Ok(());
+        }
+
+        c.machine.transition(peer_action)?;
+        c.queue.push_back(value);
+        Ok(())
+    }
+
+    pub fn receive(chan: &Arc<Mutex<ChannelInternal>>) -> Result<Value, Box<dyn Error + Send + Sync>> {
+        let mut c = chan.lock().unwrap();
+
+        let _expected_type = match &c.machine.current {
+            SessionAction::ReceiveAction(t, _) => t.clone(),
+            other => {
+                return Err(Box::new(InvalidTransition(
+                    other.clone(),
+                    SessionAction::End,
+                )));
+            }
+        };
+
+        let peer_action = c.machine.current.dual();
+
+        if c.composed {
+            let peer_arc = c
+                .linked_to
+                .as_ref()
+                .and_then(|w| w.upgrade())
+                .ok_or_else(|| Box::new(DisconnectedChannel(c.name.clone())))?;
+
+            drop(c);
+
+            let (first, second) = if Arc::as_ptr(chan) <= Arc::as_ptr(&peer_arc) {
+                (chan.clone(), peer_arc.clone())
+            } else {
+                (peer_arc.clone(), chan.clone())
+            };
+
+            let mut c1 = first.lock().unwrap();
+            let mut c2 = second.lock().unwrap();
+
+            let (c_guard, peer_guard) = if Arc::as_ptr(chan) <= Arc::as_ptr(&peer_arc) {
+                (&mut c1, &mut c2)
+            } else {
+                (&mut c2, &mut c1)
+            };
+
+            c_guard
+                .machine
+                .linked_transition(peer_action.clone(), &mut peer_guard.machine)?;
+
+            let value = c_guard
+                .queue
+                .pop_front()
+                .ok_or_else(|| Box::new(EmptyChannel(c_guard.name.clone())))?;
+
+            return Ok(value);
+        }
+
+        c.machine.transition(peer_action)?;
+        let value = c
+            .queue
+            .pop_front()
+            .ok_or_else(|| Box::new(EmptyChannel(c.name.clone())))?;
+        Ok(value)
+    }
+
+    pub fn handle_select(
+        channel: &Arc<Mutex<ChannelInternal>>,
+        label: Value,
+        continuation: SessionTerm,
+        process: &mut Process,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let lbl = match label {
+            Value::Label(s) => s,
+            _ => return Err(Box::new(ExpectedSessionChoice)),
+        };
+
+        let peer_opt = {
+            let mut c = channel.lock().unwrap();
+            let arms = match &c.machine.current {
+                SessionAction::SelectAction(arms) => arms,
+                _ => return Err(Box::new(ExpectedSessionChannel)),
+            };
+
+            if !arms.iter().any(|(l, _)| l == &lbl) {
+                return Err(Box::new(InvalidBranchSelection(
+                    SessionAction::SelectAction(arms.clone()),
+                    SessionAction::Var(lbl.clone()),
+                )));
+            }
+
+            c.machine.choose_label(&lbl)?;
+            c.linked_to.as_ref().and_then(|w| w.upgrade())
+        };
+
+        if let Some(peer) = peer_opt {
+            peer.lock().unwrap().queue.push_back(Value::Label(lbl.clone()));
+        } else {
+            channel.lock().unwrap().queue.push_back(Value::Label(lbl.clone()));
+        }
+
         process.term = continuation;
         Ok(())
     }
 
     pub fn handle_offer(
-        channel: &RefCell<ChannelInternal>,
-        branches: Vec<(Value, Box<Term>)>,
+        channel: &Arc<Mutex<ChannelInternal>>,
+        branches: Vec<(Value, SessionTerm)>,
         process: &mut Process,
-    ) -> Result<Value, Box<dyn Error>> {
-        let mut chan = channel.borrow_mut();
-        let choice = chan.receive()?;
+    ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+        let (lbl, _peer_opt) = {
+            let mut c = channel.lock().unwrap();
 
-        for (label, body) in branches {
-            if label == choice {
-                process.term = *body;
-                return Ok(choice);
+            let label = c
+                .queue
+                .pop_front()
+                .ok_or_else(|| EmptyChannel(c.name.clone()))?;
+            let lbl = match &label {
+                Value::Label(s) => s.clone(),
+                _ => return Err(Box::new(ExpectedSessionChoice)),
+            };
+
+            match &c.machine.current {
+                SessionAction::BranchAction(arms) => {
+                    if !arms.iter().any(|(l, _)| l == &lbl) {
+                        return Err(Box::new(InvalidBranchSelection(
+                            SessionAction::BranchAction(arms.clone()),
+                            SessionAction::Var(lbl.clone()),
+                        )));
+                    }
+                }
+                _ => return Err(Box::new(ExpectedSessionChannel)),
             }
-        }
+            c.machine.accept_label(&lbl)?;
+            (lbl, c.linked_to.as_ref().and_then(|w| w.upgrade()))
+        };
 
-        Err(Box::new(ValueNotInBranch(choice)))
+        let idx = branches.iter().position(|(v, _)| matches!(v, Value::Label(l) if l == &lbl))
+            .ok_or_else(|| Box::new(ValueNotInBranch(CmlTerm::Val(Value::Label(lbl.clone())))))?;
+        let (_, cont) = branches.into_iter().nth(idx).unwrap();
+
+        process.term = cont;
+        Ok(Value::Label(lbl))
+    }
+
+    pub fn mark_composed(&mut self, other: &Weak<Mutex<ChannelInternal>>) {
+        self.composed = true;
+        self.linked_to = Some(other.clone());
     }
 
     pub fn link_channels(
-        chan1: &Rc<RefCell<ChannelInternal>>,
-        chan2: &Rc<RefCell<ChannelInternal>>,
-    ) -> Result<(), Box<dyn Error>> {
-        let mut c1 = chan1.borrow_mut();
-        let mut c2 = chan2.borrow_mut();
+        chan1: &Arc<Mutex<ChannelInternal>>,
+        chan2: &Arc<Mutex<ChannelInternal>>,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let (a, b) = if Arc::as_ptr(chan1) <= Arc::as_ptr(chan2) {
+            (chan1, chan2)
+        } else {
+            (chan2, chan1)
+        };
+
+        let mut c1 = a.lock().unwrap();
+        let mut c2 = b.lock().unwrap();
 
         ProtocolMachine::validate_composition(&c1.machine, &c2.machine)?;
 
-        let weak_c1 = Rc::downgrade(chan1);
-        let weak_c2 = Rc::downgrade(chan2);
+        let w1 = Arc::downgrade(chan1);
+        let w2 = Arc::downgrade(chan2);
 
-        c1.mark_composed(&weak_c2);
-        c2.mark_composed(&weak_c1);
+        c1.mark_composed(&w2);
+        c2.mark_composed(&w1);
 
         Ok(())
     }
@@ -231,72 +348,83 @@ impl ProtocolMachine {
         }
     }
 
-    pub fn validate_transition(&self, action: SessionAction) -> Result<(), Box<dyn Error>> {
+    pub fn choose_label(&mut self, lbl: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
+        match &self.current {
+            SessionAction::SelectAction(arms) => {
+                if let Some((_, next)) = arms.iter().find(|(l, _)| l == lbl) {
+                    self.history.push(self.current.clone());
+                    self.current = next.clone();
+                    Ok(())
+                } else {
+                    Err(Box::new(InvalidBranchLabel(lbl.to_string())))
+                }
+            }
+            _ => Err(Box::new(ExpectedSelect)),
+        }
+    }
+
+    pub fn accept_label(&mut self, lbl: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
+        match &self.current {
+            SessionAction::BranchAction(arms) => {
+                if let Some((_, next)) = arms.iter().find(|(l, _)| l == lbl) {
+                    self.history.push(self.current.clone());
+                    self.current = next.clone();
+                    Ok(())
+                } else {
+                    Err(Box::new(InvalidBranchLabel(lbl.to_string())))
+                }
+            }
+            _ => Err(Box::new(ExpectedOffer)),
+        }
+    }
+
+    pub fn validate_transition(&self, action: SessionAction) -> Result<(), Box<dyn Error + Send + Sync>> {
         if !self.current.is_dual_of(&action) {
             return Err(Box::new(InvalidTransition(self.current.clone(), action)));
         }
         Ok(())
     }
 
-    fn process_state(
-        &mut self,
-        action: SessionAction,
-        linked_machine: Option<&mut ProtocolMachine>,
-    ) -> Result<SessionAction, Box<dyn Error>> {
+    fn process_state(&mut self, peer_action: SessionAction) -> SessionAction {
         use SessionAction::*;
-        let new_state = action.next_state();
-        let mut dual_state = new_state.dual();
-
-        match new_state.clone() {
-            Loop(mut body) => {
-                *body = body.next_state();
-            }
-
-            Split(a, b) => {
-                self.stack.push(*a.clone());
-                self.stack.push(*b.clone());
-            }
-
-            Rec(name, _) => {
-                if let Some(partner) = linked_machine {
-                    dual_state.unfold_recursive(&name, &partner.current);
-                }
-            }
-
-            Merge(a, b) => {
-                if let Some(partner) = linked_machine {
-                    partner.stack.push(a.dual());
-                    partner.stack.push(b.dual());
-                }
-            }
-            _ => {}
-        }
+        let new_state = match (&self.current, &peer_action) {
+            (SendAction(_, cont), ReceiveAction(_, _)) => (**cont).clone(),
+            (ReceiveAction(_, cont), SendAction(_, _)) => (**cont).clone(),
+            (RecAction(_, body), _) => (**body).clone(),
+            _ => self.current.clone(),
+        };
         self.history.push(self.current.clone());
         self.current = new_state.clone();
-        Ok(new_state)
+        new_state
     }
 
-    pub fn transition(&mut self, action: SessionAction) -> Result<(), Box<dyn Error>> {
-        self.validate_transition(action.clone())?;
-        self.process_state(action.clone(), None)?;
+    pub fn transition(&mut self, peer_action: SessionAction) -> Result<(), Box<dyn Error + Send + Sync>> {
+        self.validate_transition(peer_action.clone())?;
+        let _ = self.process_state(peer_action);
         Ok(())
     }
 
     pub fn linked_transition(
         &mut self,
-        action: SessionAction,
+        peer_action: SessionAction,
         linked_machine: &mut ProtocolMachine,
-    ) -> Result<(), Box<dyn Error>> {
-        self.validate_transition(action.clone())?;
-        linked_machine.validate_transition(action.dual())?;
-        self.process_state(action.clone(), Some(linked_machine))?;
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        self.validate_transition(peer_action.clone())?;
+        linked_machine.validate_transition(peer_action.dual())?;
+
+        let _ = self.process_state(peer_action.clone());
+        let _ = linked_machine.process_state(peer_action.dual());
+
         Ok(())
     }
 
-    pub fn validate_continuation(&self, cont: &Term) -> Result<(), Box<dyn Error>> {
+    pub fn validate_continuation(&self, cont: &SessionTerm) -> Result<(), Box<dyn Error + Send + Sync>> {
+        use SessionAction::*;
         match (&self.current, cont) {
-            (SessionAction::Send(_), Term::Send(_, _)) => Ok(()),
-            (SessionAction::Receive(_), Term::Receive(_, _, _)) => Ok(()),
+            (SendAction(_, _), SessionTerm::Send(_, _, _)) => Ok(()),
+            (ReceiveAction(_, _), SessionTerm::Receive(_, _, _)) => Ok(()),
+            (SelectAction(_), SessionTerm::Select(_, _, _)) => Ok(()),
+            (BranchAction(_), SessionTerm::Offer(_, _)) => Ok(()),
             _ => Err(Box::new(InvalidContinuation)),
         }
     }
@@ -305,44 +433,57 @@ impl ProtocolMachine {
         machine1: &ProtocolMachine,
         machine2: &ProtocolMachine,
     ) -> Result<(), SessionError> {
-        if machine1.stack.len() != machine2.stack.len() {
-            return Err(StackMismatch(machine1.stack.len(), machine2.stack.len()));
-        }
+        machine1
+            .current
+            .validate_duality_all_paths(&machine2.current)
+    }
 
-        let mut stack = vec![(machine1.current.clone(), machine2.current.clone())];
-
-        while let Some((a, b)) = stack.pop() {
-            if !a.is_dual_of(&b) {
-                return Err(DualityMismatch(a, b));
-            }
-
-            match (a.clone().next_state(), b.clone().next_state()) {
-                (SessionAction::Split(a1, a2), SessionAction::Merge(b1, b2)) => {
-                    stack.push((*a1, *b1));
-                    stack.push((*a2, *b2));
-                }
-                (SessionAction::End, SessionAction::End) => break,
-                _ => return Err(InvalidComposition(a, b)),
-            }
-        }
-
-        Ok(())
+    pub fn step_with_peer_action(
+        &mut self,
+        peer_action: SessionAction,
+    ) -> Result<SessionAction, Box<dyn Error + Send + Sync>> {
+        self.validate_transition(peer_action.clone())?;
+        Ok(self.process_state(peer_action))
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum SessionAction {
     Var(String),
-    Send(Type),
-    Receive(Type),
-    Select(Vec<SessionAction>),
-    Branch(Vec<SessionAction>),
-    Loop(Box<SessionAction>),
-    Rec(String, Box<SessionAction>),
-    Split(Box<SessionAction>, Box<SessionAction>),
-    Merge(Box<SessionAction>, Box<SessionAction>),
+    SendAction(Type, Box<SessionAction>),
+    ReceiveAction(Type, Box<SessionAction>),
+    SelectAction(Vec<(String, SessionAction)>),
+    BranchAction(Vec<(String, SessionAction)>),
+    RecAction(String, Box<SessionAction>),
     #[default]
     End,
+}
+
+impl Display for SessionAction {
+    fn fmt(&self, fmt: &mut Formatter<'_>) -> std::fmt::Result {
+        use SessionAction::*;
+        match self {
+            Var(name) => write!(fmt, "{name}"),
+            SendAction(t, c) => write!(fmt, "!>{t}. {c}"),
+            ReceiveAction(t, c) => write!(fmt, "?<{t}. {c}"),
+            SelectAction(actions) => {
+                let actions_str: Vec<String> = actions
+                    .iter()
+                    .map(|(l, s)| format!("{}: {}", l, s))
+                    .collect();
+                write!(fmt, "⊕{{{}}}", actions_str.join(", "))
+            }
+            BranchAction(actions) => {
+                let actions_str: Vec<String> = actions
+                    .iter()
+                    .map(|(l, s)| format!("{}: {}", l, s))
+                    .collect();
+                write!(fmt, "&{{{}}}", actions_str.join(", "))
+            }
+            RecAction(name, body) => write!(fmt, "μ {name}. {body}"),
+            End => write!(fmt, "end"),
+        }
+    }
 }
 
 impl SessionAction {
@@ -350,14 +491,15 @@ impl SessionAction {
         use SessionAction::*;
         match self {
             Var(name) => Var(name.clone()),
-            Send(t) => Receive(t.clone()),
-            Receive(t) => Send(t.clone()),
-            Select(actions) => Branch(actions.iter().map(|a| a.dual()).collect()),
-            Branch(actions) => Select(actions.iter().map(|a| a.dual()).collect()),
-            Loop(action) => Loop(Box::new(action.dual())),
-            Rec(name, body) => Rec(name.clone(), Box::new(body.dual())),
-            Split(a1, a2) => Merge(Box::new(a1.dual()), Box::new(a2.dual())),
-            Merge(a1, a2) => Split(Box::new(a1.dual()), Box::new(a2.dual())),
+            SendAction(t, c) => ReceiveAction(t.clone(), Box::new(c.dual())),
+            ReceiveAction(t, c) => SendAction(t.clone(), Box::new(c.dual())),
+            SelectAction(actions) => {
+                BranchAction(actions.iter().map(|(l, s)| (l.clone(), s.dual())).collect())
+            }
+            BranchAction(actions) => {
+                SelectAction(actions.iter().map(|(l, s)| (l.clone(), s.dual())).collect())
+            }
+            RecAction(name, body) => RecAction(name.clone(), Box::new(body.dual())),
             End => End,
         }
     }
@@ -365,101 +507,64 @@ impl SessionAction {
     pub fn is_dual_of(&self, other: &SessionAction) -> bool {
         use SessionAction::*;
         match (self, other) {
-            (Var(n1), Var(n2)) => n1 == n2,
-            (Send(t1), Receive(t2)) => t1 == t2,
-            (Receive(t1), Send(t2)) => t1 == t2,
-            (Select(a1), Branch(a2)) => a1.iter().zip(a2).all(|(a, b)| a.is_dual_of(b)),
-            (Branch(a1), Select(a2)) => a1.iter().zip(a2).all(|(a, b)| a.is_dual_of(b)),
-            (Loop(a1), Loop(a2)) => a1.is_dual_of(a2),
-            (Rec(name1, b1), Rec(name2, b2)) => name1 == name2 && b1.is_dual_of(b2),
-            (Split(a1, a2), Merge(b1, b2)) => a1.is_dual_of(b1) && a2.is_dual_of(b2),
-            (Merge(a1, a2), Split(b1, b2)) => a1.is_dual_of(b1) && a2.is_dual_of(b2),
             (End, End) => true,
-            _ => false,
-        }
-    }
 
-    pub fn check_linearity(&self) -> Result<(), Box<dyn Error>> {
-        let mut count = HashMap::new();
-        self.count_uses(&mut count)?;
-        Ok(count
-            .into_iter()
-            .find(|(_, uses)| *uses != 1)
-            .map(|(var, _)| Err(Box::new(IncorrectSessionVariableUses(var))))
-            .unwrap_or(Ok(()))?)
-    }
+            (Var(a), Var(b)) => a == b,
 
-    pub fn count_uses(&self, count: &mut HashMap<String, usize>) -> Result<usize, SyntaxError> {
-        use SessionAction::*;
-        match self {
-            Var(name) => {
-                *count.entry(name.clone()).or_insert(0) += 1;
-                Ok(1)
-            }
-            Rec(name, _) => {
-                *count.entry(name.clone()).or_insert(0) += 1;
-                Ok(1)
-            }
+            (SendAction(t1, c1), ReceiveAction(t2, c2))
+            | (ReceiveAction(t1, c1), SendAction(t2, c2)) => t1 == t2 && c1.is_dual_of(c2),
 
-            Select(actions) | Branch(actions) => {
-                let mut total = 0;
-                for action in actions {
-                    total += action.count_uses(count)?;
+            (RecAction(x1, b1), RecAction(x2, b2)) => x1 == x2 && b1.is_dual_of(b2),
+
+            (SelectAction(a1), BranchAction(a2)) | (BranchAction(a1), SelectAction(a2)) => {
+                if a1.len() != a2.len() {
+                    return false;
                 }
-                Ok(total)
+                let m1: HashMap<_, _> = a1.iter().map(|(l, s)| (l, s)).collect();
+                let m2: HashMap<_, _> = a2.iter().map(|(l, s)| (l, s)).collect();
+                m1.len() == m2.len()
+                    && m1
+                        .iter()
+                        .all(|(l, s1)| m2.get(l).is_some_and(|s2| s1.is_dual_of(s2)))
             }
 
-            Loop(body) => body.count_uses(count),
-
-            Split(a, b) | Merge(a, b) => {
-                let mut total = 0;
-                total += a.count_uses(count)?;
-                total += b.count_uses(count)?;
-                Ok(total)
-            }
-            Send(_) | Receive(_) | End => Ok(0),
+            _ => false,
         }
     }
 
     pub fn next_state(self) -> Self {
         use SessionAction::*;
         match self {
-            Var(name) => Var(name),
-            Select(actions) => actions[0].clone(),
-            Branch(actions) => actions[0].dual(),
-            Loop(body) => *body,
-            Rec(name, body) => {
-                let mut new_body = (*body).clone();
-                new_body.unfold_recursive(
-                    &name,
-                    &SessionAction::Rec(name.clone(), Box::new(new_body.clone())),
-                );
-                new_body.next_state()
+            Var(x) => Var(x),
+            RecAction(_, body) => *body,
+            SendAction(_, cont) | ReceiveAction(_, cont) => cont.dual(),
+            SelectAction(mut xs) | BranchAction(mut xs) => {
+                if let Some((_, s)) = xs.drain(..1).next() {
+                    s.dual()
+                } else {
+                    End
+                }
             }
-            Split(a, _) => *a,
-            Merge(_, b) => b.dual(),
-            _ => End,
+            End => End,
         }
     }
 
     pub fn unfold_recursive(&mut self, name: &str, replacement: &SessionAction) {
         use SessionAction::*;
         match self {
-            Var(n) if n == name => {
-                *self = replacement.clone();
-            }
-            Rec(n, body) if n == name => {
-                body.unfold_recursive(name, replacement);
-            }
-            Select(actions) | Branch(actions) => actions
-                .iter_mut()
-                .for_each(|a| a.unfold_recursive(name, replacement)),
+            Var(n) if n == name => *self = replacement.clone(),
+            RecAction(n, body) if n == name => body.unfold_recursive(name, replacement),
 
-            Loop(body) => body.unfold_recursive(name, replacement),
-            Split(a, b) | Merge(a, b) => {
-                a.unfold_recursive(name, replacement);
-                b.unfold_recursive(name, replacement);
+            SendAction(_, cont) | ReceiveAction(_, cont) => {
+                cont.unfold_recursive(name, replacement)
             }
+
+            SelectAction(v) | BranchAction(v) => {
+                for (_, s) in v.iter_mut() {
+                    s.unfold_recursive(name, replacement);
+                }
+            }
+
             _ => {}
         }
     }
@@ -467,11 +572,9 @@ impl SessionAction {
     pub fn can_unfold(&self, name: &str) -> bool {
         use SessionAction::*;
         match self {
-            Rec(n, _) if n == name => true,
-            Select(actions) | Branch(actions) => actions.iter().any(|a| a.can_unfold(name)),
-            Loop(body) => body.can_unfold(name),
-            Split(a, b) => a.can_unfold(name) || b.can_unfold(name),
-            Merge(a, b) => a.can_unfold(name) || b.can_unfold(name),
+            RecAction(n, _) if n == name => true,
+            SendAction(_, c) | ReceiveAction(_, c) => c.can_unfold(name),
+            SelectAction(v) | BranchAction(v) => v.iter().any(|(_, s)| s.can_unfold(name)),
             _ => false,
         }
     }
@@ -479,10 +582,9 @@ impl SessionAction {
     pub fn allows_select(&self) -> bool {
         use SessionAction::*;
         match self {
-            Select(_) => true,
-            Branch(actions) => actions.iter().any(SessionAction::allows_select),
-            Loop(body) => body.allows_select(),
-            Rec(_, body) => body.allows_select(),
+            SelectAction(_) => true,
+            SendAction(_, c) | ReceiveAction(_, c) | RecAction(_, c) => c.allows_select(),
+            BranchAction(v) => v.iter().any(|(_, s)| s.allows_select()),
             _ => false,
         }
     }
@@ -490,227 +592,159 @@ impl SessionAction {
     pub fn allows_offer(&self) -> bool {
         use SessionAction::*;
         match self {
-            Branch(_) => true,
-            Select(actions) => actions.iter().any(SessionAction::allows_offer),
-            Loop(body) => body.allows_offer(),
-            Rec(_, body) => body.allows_offer(),
+            BranchAction(_) => true,
+            SendAction(_, c) | ReceiveAction(_, c) | RecAction(_, c) => c.allows_offer(),
+            SelectAction(v) => v.iter().any(|(_, s)| s.allows_offer()),
             _ => false,
         }
     }
 
-    pub fn expected_type(&self) -> Result<Type, Box<dyn Error>> {
+    pub fn expected_type(&self) -> Result<Type, Box<dyn Error + Send + Sync>> {
         use SessionAction::*;
         match self {
-            Send(t) => Ok(t.clone()),
-            Receive(t) => Ok(t.clone()),
+            SendAction(t, _) | ReceiveAction(t, _) => Ok(t.clone()),
             _ => Err(Box::new(ExpectedSendOrReceive)),
         }
+    }
+
+    fn dfs_validate_duality(
+        &self,
+        other: &SessionAction,
+        seen: &mut HashSet<(usize, usize)>,
+    ) -> Result<(), SessionError> {
+        use SessionAction::*;
+
+        let key = (self as *const _ as usize, other as *const _ as usize);
+        if !seen.insert(key) {
+            return Ok(());
+        }
+
+        match (self, other) {
+            (End, End) => Ok(()),
+
+            (Var(_), Var(_)) => Ok(()),
+
+            (SendAction(t1, c1), ReceiveAction(t2, c2))
+            | (ReceiveAction(t1, c1), SendAction(t2, c2)) => {
+                if t1 != t2 {
+                    return Err(InvalidComposition(self.clone(), other.clone()));
+                }
+                c1.dfs_validate_duality(c2, seen)
+            }
+
+            (RecAction(x1, b1), RecAction(x2, b2)) if x1 == x2 => b1.dfs_validate_duality(b2, seen),
+
+            (SelectAction(xs), BranchAction(ys)) | (BranchAction(xs), SelectAction(ys)) => {
+                let mx: HashMap<_, _> = xs.iter().cloned().collect();
+                let my: HashMap<_, _> = ys.iter().cloned().collect();
+
+                if mx.len() != my.len() || !mx.keys().all(|k| my.contains_key(k)) {
+                    return Err(BranchCountMismatch(mx.len(), my.len()));
+                }
+
+                for (lbl, sx) in mx {
+                    sx.dfs_validate_duality(my.get(&lbl).unwrap(), seen)?
+                }
+
+                Ok(())
+            }
+
+            _ => Err(InvalidComposition(self.clone(), other.clone())),
+        }
+    }
+
+    pub fn validate_duality_all_paths(&self, other: &SessionAction) -> Result<(), SessionError> {
+        let mut seen = HashSet::new();
+        self.dfs_validate_duality(other, &mut seen)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::rc::Rc;
-
-    fn setup_channel(name: &str) -> Rc<RefCell<ChannelInternal>> {
-        Rc::new(RefCell::new(ChannelInternal::new(name)))
-    }
-
-    fn setup_channel_with_protocol(
-        name: &str,
-        initial_action: SessionAction,
-    ) -> Rc<RefCell<ChannelInternal>> {
-        Rc::new(RefCell::new(ChannelInternal::with_protocol(
-            name,
-            initial_action,
-        )))
-    }
-
+pub mod test {
+    use crate::channel::ProtocolMachine;
     #[test]
-    fn test_new_channel_initialization() {
-        let channel = setup_channel("test_channel");
-        let channel_ref = channel.borrow();
+    fn send_receive_advances_both_sides() {
+        use crate::channel::SessionAction::*;
+        use crate::syntax::Type;
 
-        assert_eq!(channel_ref.name, "test_channel");
-        assert!(channel_ref.queue.is_empty());
-        assert_eq!(channel_ref.machine.current, SessionAction::End);
-        assert!(!channel_ref.composed);
-        assert!(channel_ref.linked_to.is_none());
-    }
+        let s = SendAction(Type::Int, Box::new(End));
+        let r = ReceiveAction(Type::Int, Box::new(End));
 
-    #[test]
-    fn test_basic_send_receive() {
-        let chan = setup_channel_with_protocol("test_channel", SessionAction::Receive(Type::Int));
-        let value = Value::Int(42);
+        let mut m1 = ProtocolMachine::new(s.clone()); // local expects to send
+        let mut m2 = ProtocolMachine::new(r.clone()); // peer expects to receive
 
-        chan.borrow_mut().send(value.clone()).unwrap();
-        assert_eq!(chan.borrow().queue.len(), 1);
-        assert_eq!(chan.borrow().machine.current, SessionAction::End);
-
-        let chan = setup_channel_with_protocol("test_channel", SessionAction::Send(Type::Int));
-        chan.borrow_mut().queue.push_back(value.clone());
-        let received = chan.borrow_mut().receive().unwrap();
-        assert_eq!(received, value);
-        assert!(chan.borrow().queue.is_empty());
-        assert_eq!(chan.borrow().machine.current, SessionAction::End);
-    }
-
-    #[test]
-    fn test_linking_channels() {
-        let chan1 = setup_channel("channel1");
-        let chan2 = setup_channel("channel2");
-
-        ChannelInternal::link_channels(&chan1, &chan2).unwrap();
-
-        let c1 = chan1.borrow();
-        let c2 = chan2.borrow();
-        assert!(c1.composed);
-        assert!(c2.composed);
-        assert!(Rc::ptr_eq(
-            &c1.linked_to.as_ref().unwrap().upgrade().unwrap(),
-            &chan2
-        ));
-        assert!(Rc::ptr_eq(
-            &c2.linked_to.as_ref().unwrap().upgrade().unwrap(),
-            &chan1
-        ));
-    }
-
-    #[test]
-    fn test_composed_channel_communication() {
-        let chan1 = setup_channel_with_protocol("channel1", SessionAction::Receive(Type::Int));
-        let chan2 = setup_channel_with_protocol("channel2", SessionAction::Send(Type::Int));
-        ChannelInternal::link_channels(&chan1, &chan2).unwrap();
-        let value = Value::Int(42);
-
-        chan1.borrow_mut().send(value.clone()).unwrap();
-        assert_eq!(chan2.borrow().queue.len(), 1);
-        assert_eq!(chan2.borrow().queue[0], value);
-        assert_eq!(chan1.borrow().machine.current, SessionAction::End);
-    }
-
-    #[test]
-    fn test_protocol_machine_transitions() {
-        let mut machine = ProtocolMachine::new(SessionAction::Send(Type::Int));
-        machine
-            .transition(SessionAction::Receive(Type::Int))
+        // Apply peer events: m1 sees peer Receive, m2 sees peer Send
+        m1.transition(ReceiveAction(Type::Int, Box::new(End)))
             .unwrap();
-        assert_eq!(machine.current, SessionAction::Send(Type::Int).next_state());
-        let result = machine.transition(SessionAction::Send(Type::Int));
-        assert!(result.is_err());
+        m2.transition(SendAction(Type::Int, Box::new(End))).unwrap();
+
+        assert_eq!(m1.current, End);
+        assert_eq!(m2.current, End);
     }
 
     #[test]
-    fn test_protocol_machine_composition() {
-        let machine1 = ProtocolMachine::new(SessionAction::Split(
-            Box::new(SessionAction::Send(Type::Int)),
-            Box::new(SessionAction::Receive(Type::Int)),
-        ));
-
-        let machine2 = ProtocolMachine::new(SessionAction::Merge(
-            Box::new(SessionAction::Receive(Type::Int)),
-            Box::new(SessionAction::Send(Type::Int)),
-        ));
-
-        let _ = ProtocolMachine::validate_composition(&machine1, &machine2);
-
-        let bad_machine = ProtocolMachine::new(SessionAction::End);
-        let result = ProtocolMachine::validate_composition(&machine1, &bad_machine);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_error_conditions() {
-        let chan = setup_channel("error_chan");
-        let result = chan.borrow_mut().receive();
-        assert!(result.is_err());
-
-        let invalid_label = Value::Int(42);
-        let mut process = Process::new(Term::Bottom);
-        let result =
-            ChannelInternal::handle_select(&chan, invalid_label, Term::Bottom, &mut process);
-        assert!(result.is_err());
-
-        let composed_chan = setup_channel("composed_chan");
-        composed_chan.borrow_mut().composed = true;
-        let result = composed_chan.borrow_mut().send(Value::Unit);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_rec_unfolding() {
-        let rec_action = SessionAction::Rec(
-            "X".into(),
-            Box::new(SessionAction::Split(
-                Box::new(SessionAction::Send(Type::Int)),
-                Box::new(SessionAction::Var("X".into())),
-            )),
-        );
-
-        let expected = SessionAction::Split(
-            Box::new(SessionAction::Send(Type::Int)),
-            Box::new(SessionAction::Rec(
-                "X".into(),
-                Box::new(SessionAction::Send(Type::Int)),
-            )),
-        );
-        let next = rec_action.next_state();
-        assert_eq!(next, expected);
-    }
-
-    #[test]
-    fn test_recursive_protocol_unfolding() {
-        let action = SessionAction::Rec("X".into(), Box::new(SessionAction::Send(Type::Int)));
-
-        let mut machine = ProtocolMachine::new(action);
-        match machine.transition(SessionAction::Rec(
-            "X".into(),
-            Box::new(SessionAction::Receive(Type::Int)),
-        )) {
-            Ok(_) => {}
-            Err(e) => panic!("{}", e),
-        }
-        assert_eq!(machine.current, SessionAction::End);
-    }
-
-    #[test]
-    fn test_branching_protocols() {
-        let protocol = SessionAction::Select(vec![
-            SessionAction::Send(Type::Int),
-            SessionAction::Receive(Type::Bool),
+    fn select_offer_picks_label_continuation() {
+        use crate::channel::SessionAction::*;
+        let s = SelectAction(vec![
+            ("L".into(), End),
+            ("R".into(), RecAction("X".into(), Box::new(End))),
         ]);
+        let b = s.dual();
 
-        let chan = setup_channel_with_protocol("branch", protocol);
+        let mut m_sel = ProtocolMachine::new(s);
+        let mut m_off = ProtocolMachine::new(b);
 
-        let label = Value::SessionChoice(
-            "0".into(),
-            Rc::new(RefCell::new(ChannelInternal::new("choice"))),
-        );
+        m_sel.choose_label("R").unwrap();
+        m_off.accept_label("R").unwrap();
 
-        let mut process = Process::new(Term::Bottom);
-
-        match ChannelInternal::handle_select(&chan, label.clone(), Term::Bottom, &mut process) {
-            Ok(_) => {
-                assert_eq!(process.term, Term::Bottom);
-            }
-            Err(e) => {
-                panic!("{}", e);
-            }
-        }
-
-        let bad_label = Value::SessionChoice(
-            "2".into(),
-            Rc::new(RefCell::new(ChannelInternal::new("choice"))),
-        );
-        assert!(
-            ChannelInternal::handle_select(&chan, bad_label, Term::Bottom, &mut process).is_err()
-        );
+        assert_eq!(m_sel.current, RecAction("X".into(), Box::new(End)));
+        assert_eq!(m_off.current, RecAction("X".into(), Box::new(End)));
     }
 
     #[test]
-    fn test_session_termination_rules() {
-        let chan = setup_channel_with_protocol("ended", SessionAction::End);
-        assert!(chan.borrow_mut().send(Value::Unit).is_err());
+    fn channel_select_offer_flow() {
+        use crate::channel::{ChannelInternal, SessionAction::*};
+        use std::sync::{Arc, Mutex};
+
+        let c1 = Arc::new(Mutex::new(ChannelInternal::with_protocol(
+            "c1",
+            SelectAction(vec![("A".into(), End), ("B".into(), End)]),
+        )));
+        let c2 = Arc::new(Mutex::new(ChannelInternal::with_protocol(
+            "c2",
+            BranchAction(vec![("A".into(), End), ("B".into(), End)]),
+        )));
+
+        ChannelInternal::link_channels(&c1, &c2).unwrap();
+
+        let mut p1 = crate::game_semantics::Process::new(crate::syntax::SessionTerm::End);
+        let mut p2 = crate::game_semantics::Process::new(crate::syntax::SessionTerm::End);
+
+        ChannelInternal::handle_select(
+            &c1,
+            crate::syntax::Value::Label("B".into()),
+            crate::syntax::SessionTerm::End,
+            &mut p1,
+        )
+        .unwrap();
+        let got = ChannelInternal::handle_offer(
+            &c2,
+            vec![
+                (
+                    crate::syntax::Value::Label("A".into()),
+                    crate::syntax::SessionTerm::End,
+                ),
+                (
+                    crate::syntax::Value::Label("B".into()),
+                    crate::syntax::SessionTerm::End,
+                ),
+            ],
+            &mut p2,
+        )
+        .unwrap();
+
+        assert_eq!(got, crate::syntax::Value::Label("B".into()));
+        assert!(matches!(c1.lock().unwrap().machine.current, End));
+        assert!(matches!(c2.lock().unwrap().machine.current, End));
     }
 }
